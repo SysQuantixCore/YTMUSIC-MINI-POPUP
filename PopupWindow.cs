@@ -32,15 +32,17 @@ namespace YTMusicPopup
     {
         private WebView2 _webView;
         private Button? _btnAuth;
-        private Border? _settingsPanel;
+        private SettingsWindow? _settingsWindow;
         private ToastWindow? _toast;
+        private Task<CoreWebView2Environment>? _environmentTask;
+        private string? _lastLoginCheckUrl;
         private readonly AppSettings _settings = AppSettings.Load();
         private bool _isClosing = false;
         private bool _keepOpenForAuth = false;
         private bool _isLoggedIn = false;
         private int _screenshotIndex = 0;
+        private bool _trimmedForProfile = false;
 
-        // Atalhos de teclado (escopo configurável em Configurações)
         private const int WH_KEYBOARD_LL = 13;
         private const int WM_KEYDOWN = 0x0100;
         private const int VK_LEFT = 0x25;
@@ -54,16 +56,13 @@ namespace YTMusicPopup
         private LowLevelKeyboardProc? _keyboardProc;
         private IntPtr _keyboardHook = IntPtr.Zero;
 
-        /// <summary>Triggered whenever the login state changes.</summary>
         public event EventHandler? LoginStateChanged;
 
-        /// <summary>Indicates whether an active Google/YouTube Music session exists in WebView2.</summary>
         public bool IsLoggedIn => _isLoggedIn;
 
         private const string OfficialLoginUrl =
-            "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Dpt%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F&hl=pt-BR";
+            "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F&hl=en-US";
 
-        // Win32 API to trim working set memory when minimized/hidden
         [DllImport("psapi.dll")]
         private static extern bool EmptyWorkingSet(IntPtr hwProc);
 
@@ -98,6 +97,9 @@ namespace YTMusicPopup
 
         public PopupWindow()
         {
+            _environmentTask = CreateWebViewEnvironmentAsync();
+            _isLoggedIn = _settings.LastKnownLoggedIn;
+
             Title = "YT Music";
             Width = 390;
             Height = 540;
@@ -108,12 +110,10 @@ namespace YTMusicPopup
             Topmost = _settings.AlwaysOnTop;
             ShowInTaskbar = false;
 
-            // Hide when losing focus, unless performing authentication
             Deactivated += (s, e) =>
             {
-                if (!_isClosing && !_keepOpenForAuth)
+                if (!_isClosing && !_keepOpenForAuth && _settingsWindow?.IsVisible != true)
                 {
-                    SetSettingsOpen(false);
                     _toast?.Close();
                     Hide();
                     TrimMemory();
@@ -144,18 +144,11 @@ namespace YTMusicPopup
             Grid.SetRow(_webView, 1);
             grid.Children.Add(_webView);
 
-            var root = new Grid();
-            root.Children.Add(grid);
-
-            _settingsPanel = CreateSettingsPanel();
-            root.Children.Add(_settingsPanel);
-
-            mainBorder.Child = root;
+            mainBorder.Child = grid;
             Content = mainBorder;
 
             Loaded += async (s, e) => await InitializeWebViewAsync();
 
-            // Install low-level keyboard hook for playback shortcuts
             _keyboardProc = KeyboardHookProc;
             _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, GetModuleHandle(null), 0);
         }
@@ -171,7 +164,7 @@ namespace YTMusicPopup
 
                 if (enabled)
                 {
-                    // Standby uses Ctrl + arrows so plain arrows keep working in other apps
+                    // Standby requires Ctrl + arrows so plain arrows still work in other apps
                     bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x80) != 0;
                     if (active || ctrlDown)
                     {
@@ -244,10 +237,10 @@ namespace YTMusicPopup
 
             _btnAuth = new Button
             {
-                Content = _isLoggedIn ? "Log Out" : "Log In / Register",
+                Content = _isLoggedIn ? "Sign Out" : "Sign In / Register",
                 ToolTip = _isLoggedIn
                     ? "Sign out of YouTube Music"
-                    : "Open official YouTube Music sign-in or account registration page",
+                    : "Open official YouTube Music sign-in or account creation page",
                 Height = 24,
                 Padding = new Thickness(8, 0, 8, 0),
                 Margin = new Thickness(0, 0, 6, 0),
@@ -268,22 +261,13 @@ namespace YTMusicPopup
                     OpenLoginOrRegister();
             };
 
-            var btnSettings = CreateHeaderButton("⚙", "Settings", () =>
-                SetSettingsOpen(_settingsPanel?.Visibility != Visibility.Visible));
-
-            var btnScreenshot = CreateHeaderButton("📷", "Take screenshot (ScreenShots folder)", () =>
-                CaptureScreenshot());
-
-            var btnHome = CreateHeaderButton("⌂", "Home", () =>
-            {
-                _keepOpenForAuth = false;
-                _webView.CoreWebView2?.Navigate("https://music.youtube.com");
-            });
-
+            var btnSettings = CreateHeaderButton("⚙", "Settings", () => OpenSettings());
+            var btnScreenshot = CreateHeaderButton("📷", "Take screenshot (ScreenShots folder)", () => CaptureScreenshot());
+            var btnHome = CreateHeaderButton("⌂", "Home", () => NavigateHome());
             var btnHide = CreateHeaderButton("—", "Minimize to Tray", () =>
             {
                 _keepOpenForAuth = false;
-                SetSettingsOpen(false);
+                _settingsWindow?.Close();
                 _toast?.Close();
                 Hide();
                 TrimMemory();
@@ -302,94 +286,23 @@ namespace YTMusicPopup
             return bar;
         }
 
-        private Border CreateSettingsPanel()
+        private void OpenSettings()
         {
-            var panel = new Border
+            if (_settingsWindow?.IsVisible == true)
             {
-                Background = new SolidColorBrush(Color.FromArgb(248, 24, 24, 24)),
-                Visibility = Visibility.Collapsed,
-                Padding = new Thickness(18)
+                _settingsWindow.Close();
+                return;
+            }
+
+            _settingsWindow = new SettingsWindow(_settings);
+            _settingsWindow.AlwaysOnTopChanged += (s, e) => Topmost = _settings.AlwaysOnTop;
+            _settingsWindow.Closed += (s, e) =>
+            {
+                if (ReferenceEquals(_settingsWindow, s))
+                    _settingsWindow = null;
+                if (!_isClosing) Activate();
             };
-
-            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-
-            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
-            var close = new Button
-            {
-                Content = "✕",
-                Width = 24,
-                Height = 24,
-                Background = Brushes.Transparent,
-                Foreground = Brushes.LightGray,
-                BorderThickness = new Thickness(0),
-                FontSize = 12,
-                Cursor = Cursors.Hand
-            };
-            close.Click += (s, e) => SetSettingsOpen(false);
-            DockPanel.SetDock(close, Dock.Right);
-            header.Children.Add(close);
-            header.Children.Add(new TextBlock
-            {
-                Text = "Settings",
-                Foreground = Brushes.White,
-                FontSize = 16,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            stack.Children.Add(header);
-
-            stack.Children.Add(CreateSettingCheckBox(
-                "Shortcuts when pop-up is active",
-                "Arrow keys while the pop-up is focused",
-                _settings.ShortcutsWhenActive,
-                value =>
-                {
-                    _settings.ShortcutsWhenActive = value;
-                    _settings.Save();
-                }));
-
-            stack.Children.Add(CreateSettingCheckBox(
-                "Shortcuts in standby (Ctrl + arrows)",
-                "Ctrl + arrows work even when the pop-up is in the tray",
-                _settings.ShortcutsInStandby,
-                value =>
-                {
-                    _settings.ShortcutsInStandby = value;
-                    _settings.Save();
-                }));
-
-            stack.Children.Add(CreateSettingCheckBox(
-                "Always on top",
-                "Keep the pop-up above other windows",
-                _settings.AlwaysOnTop,
-                value =>
-                {
-                    _settings.AlwaysOnTop = value;
-                    Topmost = value;
-                    _settings.Save();
-                }));
-
-            stack.Children.Add(new TextBlock
-            {
-                Text = "Keys (pop-up active):\n  →  Next track        ←  Previous track\n  ↑  Volume +5%       ↓  Volume -5%\n  PrtSc  Take screenshot",
-                Foreground = new SolidColorBrush(Color.FromRgb(170, 170, 170)),
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 10, 0, 0)
-            });
-
-            panel.Child = stack;
-            return panel;
-        }
-
-        private void SetSettingsOpen(bool open)
-        {
-            if (_settingsPanel == null) return;
-
-            // WebView2 uses a child HWND that is always drawn above WPF content.
-            // Hide it while the settings panel is visible to avoid airspace issues.
-            _webView.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
-            _settingsPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            _settingsWindow.ShowNear(this);
         }
 
         private void ShowToast(string message)
@@ -400,18 +313,11 @@ namespace YTMusicPopup
                 _toast = new ToastWindow(message);
                 _toast.ShowNear(this);
             }
-            catch
-            {
-                // Toast failures must never affect the screenshot itself
-            }
+            catch { }
         }
 
         private void CaptureScreenshot()
         {
-            if (_settingsPanel?.Visibility == Visibility.Visible)
-                SetSettingsOpen(false);
-
-            // Let WPF/WebView2 finish rendering before copying the screen area
             Dispatcher.BeginInvoke(new Action(CaptureScreenshotCore), DispatcherPriority.Render);
         }
 
@@ -452,12 +358,9 @@ namespace YTMusicPopup
                 encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, 92L);
                 bitmap.Save(path, jpegCodec, encoderParams);
 
-                ShowToast("Screenshot salvo\n" + Path.GetFileName(path));
+                ShowToast("Screenshot saved\n" + Path.GetFileName(path));
             }
-            catch
-            {
-                // A screenshot failure must never close the popup
-            }
+            catch { }
         }
 
         private static bool IsClickOnButton(object originalSource)
@@ -469,22 +372,6 @@ namespace YTMusicPopup
                 element = VisualTreeHelper.GetParent(element);
             }
             return false;
-        }
-
-        private static CheckBox CreateSettingCheckBox(string text, string tooltip, bool isChecked, Action<bool> onChanged)
-        {
-            var checkBox = new CheckBox
-            {
-                Content = text,
-                ToolTip = tooltip,
-                IsChecked = isChecked,
-                Foreground = new SolidColorBrush(Color.FromRgb(220, 220, 220)),
-                Margin = new Thickness(0, 0, 0, 10),
-                Cursor = Cursors.Hand
-            };
-            checkBox.Checked += (s, e) => onChanged(true);
-            checkBox.Unchecked += (s, e) => onChanged(false);
-            return checkBox;
         }
 
         private Button CreateHeaderButton(string text, string tooltip, Action onClick)
@@ -506,31 +393,48 @@ namespace YTMusicPopup
             return btn;
         }
 
-        private async Task InitializeWebViewAsync()
+        private Task<CoreWebView2Environment> CreateWebViewEnvironmentAsync()
         {
             string userDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "YTMusicPopup_Profile"
             );
 
-            // Arguments to significantly minimize Chromium RAM and CPU usage
+            string gpuArgs = _settings.GraphicsAcceleration switch
+            {
+                "Disabled" => " --disable-gpu",
+                "Forced" => " --ignore-gpu-blocklist --enable-gpu-rasterization",
+                _ => ""
+            };
+
+            string rendererLimit = BuildProfile.Is64Bit ? "" : " --renderer-process-limit=2";
+
             var options = new CoreWebView2EnvironmentOptions
             {
                 AdditionalBrowserArguments =
-                    "--disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter " +
+                    "--no-first-run " +
+                    "--no-default-browser-check " +
+                    "--disable-features=" + BuildProfile.DisabledFeatures + " " +
                     "--disable-background-networking " +
+                    "--disable-component-update " +
+                    "--disable-domain-reliability " +
                     "--disable-default-apps " +
                     "--disable-extensions " +
                     "--disable-sync " +
-                    "--disable-gpu-shader-disk-cache " +
-                    "--disk-cache-size=33554432 " + // Limit HTTP disk cache to 32 MB
-                    "--renderer-process-limit=1"    // Restrict to a single renderer process
+                    "--disable-breakpad " +
+                    "--disk-cache-size=" + BuildProfile.DiskCacheBytes +
+                    rendererLimit +
+                    gpuArgs
             };
 
-            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+            return CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+        }
+
+        private async Task InitializeWebViewAsync()
+        {
+            var env = await (_environmentTask ??= CreateWebViewEnvironmentAsync());
             await _webView.EnsureCoreWebView2Async(env);
 
-            // Disable unnecessary features
             var settings = _webView.CoreWebView2.Settings;
             settings.AreDefaultContextMenusEnabled = false;
             settings.AreDevToolsEnabled = false;
@@ -538,42 +442,137 @@ namespace YTMusicPopup
             settings.IsZoomControlEnabled = false;
             settings.IsSwipeNavigationEnabled = false;
 
-            // Detect when login/logout concludes and redirects back to YouTube Music
+            // Keep popup open while native JS dialogs (e.g. beforeunload) are active
+            _webView.CoreWebView2.ScriptDialogOpening += (s, e) =>
+            {
+                _keepOpenForAuth = true;
+                if (e.Kind == CoreWebView2ScriptDialogKind.Beforeunload)
+                    e.Accept();
+                ReleaseKeepOpenAfterDelay(2500);
+            };
+
             _webView.CoreWebView2.NavigationCompleted += async (s, e) =>
             {
                 string currentUrl = _webView.CoreWebView2.Source ?? "";
                 if (currentUrl.StartsWith("https://music.youtube.com", StringComparison.OrdinalIgnoreCase))
                 {
                     _keepOpenForAuth = false;
+                    if (currentUrl == _lastLoginCheckUrl) return;
+
+                    _lastLoginCheckUrl = currentUrl;
                     await UpdateLoginStateAsync();
+
+                    if (!BuildProfile.Is64Bit && !_trimmedForProfile)
+                    {
+                        _trimmedForProfile = true;
+                        TrimMemory();
+                    }
                 }
             };
 
-            // Inject CSS optimizations only into YouTube Music (leaves the login UI untouched)
             await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
                 window.addEventListener('DOMContentLoaded', () => {
-                    if (window.location.hostname === 'music.youtube.com') {
-                        const style = document.createElement('style');
-                        style.innerHTML = `
-                            /* Hide heavy/unnecessary UI elements in mini mode */
-                            ytmusic-nav-bar { height: 48px !important; }
-                            #guide, tp-yt-app-drawer { display: none !important; }
-                            /* Hide the visual video player surface to save GPU/CPU while keeping audio alive */
-                            #song-video { opacity: 0 !important; pointer-events: none !important; height: 1px !important; }
-                            ::-webkit-scrollbar { width: 4px; }
-                            ::-webkit-scrollbar-thumb { background: #444; border-radius: 2px; }
-                        `;
-                        document.head.appendChild(style);
-                    }
+                    if (window.location.hostname !== 'music.youtube.com') return;
+
+                    const style = document.createElement('style');
+                    style.innerHTML = `
+                        #guide, tp-yt-app-drawer { display: none !important; }
+                        ::-webkit-scrollbar { width: 4px; }
+                        ::-webkit-scrollbar-thumb { background: #444; border-radius: 2px; }
+
+                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom,
+                        .ytp-gradient-top, ytmusic-player-bar {
+                            opacity: 1 !important;
+                            visibility: visible !important;
+                        }
+                        .ytp-idle .ytp-chrome-bottom, .ytp-idle .ytp-chrome-top {
+                            opacity: 1 !important;
+                            visibility: visible !important;
+                        }
+
+                        /* Block stray clicks on video surface so pausing cannot resume unexpectedly */
+                        #song-video { pointer-events: none !important; }
+                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-chrome-controls,
+                        .ytp-button, ytmusic-player-bar { pointer-events: auto !important; }
+                    `;
+                    document.head.appendChild(style);
+
+                    setInterval(() => {
+                        const player = document.querySelector('#movie_player');
+                        if (player) player.classList.remove('ytp-idle');
+                    }, 700);
+
+                    // Switch to the video tab by default instead of static album art
+                    let attempts = 0;
+                    const viewTimer = setInterval(() => {
+                        if (window.__ytmDefaultViewApplied || attempts++ > 12) {
+                            clearInterval(viewTimer);
+                            return;
+                        }
+                        const tabs = document.querySelectorAll('[role=tab], tp-yt-paper-tab');
+                        for (const tab of tabs) {
+                            const text = (tab.innerText || tab.textContent || '').trim().toLowerCase();
+                            if (text !== 'video' && text !== 'vídeo') continue;
+
+                            window.__ytmDefaultViewApplied = true;
+                            const selected = tab.getAttribute('aria-selected') === 'true' ||
+                                             tab.classList.contains('iron-selected');
+                            if (!selected) tab.click();
+                            clearInterval(viewTimer);
+                            break;
+                        }
+                    }, 400);
                 });
             ");
 
             _webView.CoreWebView2.Navigate("https://music.youtube.com");
         }
 
+        public async void NavigateHome()
+        {
+            if (_webView?.CoreWebView2 == null) return;
+
+            _keepOpenForAuth = true;
+
+            try
+            {
+                // Use SPA navigation to avoid a full page reload and native "unsaved changes" prompts
+                await _webView.CoreWebView2.ExecuteScriptAsync(@"
+                    (() => {
+                        const link = document.querySelector('a[href='/'], ytmusic-nav-bar a[href='/']');
+                        if (link) { link.click(); return; }
+                        history.pushState(null, '', '/');
+                        window.dispatchEvent(new PopStateEvent('popstate'));
+                    })()
+                ");
+            }
+            catch { }
+
+            ReleaseKeepOpenAfterDelay();
+        }
+
+        private void ReleaseKeepOpenAfterDelay(int milliseconds = 1500)
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(milliseconds) };
+            EventHandler? handler = null;
+            handler = (s, e) =>
+            {
+                timer.Stop();
+                timer.Tick -= handler;
+                if (!_isClosing)
+                {
+                    _keepOpenForAuth = false;
+                    Activate();
+                }
+            };
+            timer.Tick += handler;
+            timer.Start();
+        }
+
         public void OpenLoginOrRegister()
         {
             _keepOpenForAuth = true;
+            _lastLoginCheckUrl = null;
 
             if (!IsVisible)
             {
@@ -588,6 +587,7 @@ namespace YTMusicPopup
         public void Logout()
         {
             _keepOpenForAuth = true;
+            _lastLoginCheckUrl = null;
 
             if (!IsVisible)
             {
@@ -597,9 +597,8 @@ namespace YTMusicPopup
 
             Activate();
 
-            // Terminate Google session and redirect back to YouTube Music
             _webView.CoreWebView2?.Navigate(
-                "https://accounts.google.com/Logout?hl=pt-BR&continue=https%3A%2F%2Fmusic.youtube.com");
+                "https://accounts.google.com/Logout?hl=en-US&continue=https%3A%2F%2Fmusic.youtube.com");
         }
 
         private async Task UpdateLoginStateAsync()
@@ -610,7 +609,6 @@ namespace YTMusicPopup
 
             try
             {
-                // Google session cookies (only present during an active session)
                 var cookieNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var uri in new[] { "https://music.youtube.com/", "https://accounts.google.com/" })
                 {
@@ -622,7 +620,6 @@ namespace YTMusicPopup
             }
             catch { }
 
-            // Fallback: check DOM for account/avatar button presence in the navigation bar
             if (!loggedIn)
             {
                 try
@@ -642,6 +639,8 @@ namespace YTMusicPopup
             if (loggedIn == _isLoggedIn) return;
 
             _isLoggedIn = loggedIn;
+            _settings.LastKnownLoggedIn = loggedIn;
+            _settings.Save();
             RefreshAuthButton();
             LoginStateChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -769,6 +768,7 @@ namespace YTMusicPopup
             }
             _keyboardProc = null;
 
+            _settingsWindow?.Close();
             _toast?.Close();
             _webView?.Dispose();
             Close();

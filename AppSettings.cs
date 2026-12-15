@@ -1,27 +1,25 @@
 using System.IO;
 using System.Text.Json;
 
-
 namespace YTMusicPopup
 {
     public class AppSettings
     {
-        // Simple arrow keys work when the popup has focus
         public bool ShortcutsWhenActive { get; set; } = true;
 
-
-        // Ctrl + arrow keys work even when the popup is in standby (tray)
         public bool ShortcutsInStandby { get; set; } = false;
-
 
         public bool AlwaysOnTop { get; set; } = true;
 
+        // Auto = use GPU if available, Disabled = software rendering, Forced = ignore GPU blocklist
+        public string GraphicsAcceleration { get; set; } = "Auto";
+
+        public bool LastKnownLoggedIn { get; set; }
 
         private static string SettingsPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "YTMusicPopup",
             "settings.json");
-
 
         public static AppSettings Load()
         {
@@ -29,7 +27,6 @@ namespace YTMusicPopup
             {
                 if (!File.Exists(SettingsPath))
                     return new AppSettings();
-
 
                 string json = File.ReadAllText(SettingsPath);
                 return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
@@ -40,7 +37,6 @@ namespace YTMusicPopup
             }
         }
 
-
         public void Save()
         {
             try
@@ -49,7 +45,6 @@ namespace YTMusicPopup
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
 
-
                 File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, new JsonSerializerOptions
                 {
                     WriteIndented = true
@@ -57,7 +52,6 @@ namespace YTMusicPopup
             }
             catch
             {
-                // Invalid settings should not crash the application
             }
         }
     }

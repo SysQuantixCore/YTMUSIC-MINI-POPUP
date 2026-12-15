@@ -1,0 +1,198 @@
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using Brushes = System.Windows.Media.Brushes;
+using Button = System.Windows.Controls.Button;
+using CheckBox = System.Windows.Controls.CheckBox;
+using ComboBox = System.Windows.Controls.ComboBox;
+using ComboBoxItem = System.Windows.Controls.ComboBoxItem;
+using Color = System.Windows.Media.Color;
+using Orientation = System.Windows.Controls.Orientation;
+
+namespace YTMusicPopup
+{
+    /// <summary>
+    /// Separate top-level window so opening settings never hides/shows the WebView2 HWND
+    /// (which caused rendering artifacts) and is not hidden behind it (airspace).
+    /// </summary>
+    internal sealed class SettingsWindow : Window
+    {
+        private readonly AppSettings _settings;
+
+        public event EventHandler? AlwaysOnTopChanged;
+
+        public SettingsWindow(AppSettings settings)
+        {
+            _settings = settings;
+
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.WidthAndHeight;
+
+            var border = new Border
+            {
+                Width = 360,
+                Background = new SolidColorBrush(Color.FromRgb(28, 28, 28)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(60, 60, 60)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(18),
+                Effect = new DropShadowEffect
+                {
+                    BlurRadius = 16,
+                    ShadowDepth = 2,
+                    Opacity = 0.6,
+                    Color = Colors.Black
+                }
+            };
+
+            var stack = new StackPanel();
+
+            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+            var close = new Button
+            {
+                Content = "✕",
+                Width = 24,
+                Height = 24,
+                Background = Brushes.Transparent,
+                Foreground = Brushes.LightGray,
+                BorderThickness = new Thickness(0),
+                FontSize = 12,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = "Close"
+            };
+            close.Click += (s, e) => Close();
+            DockPanel.SetDock(close, Dock.Right);
+            header.Children.Add(close);
+            header.Children.Add(new TextBlock
+            {
+                Text = "Settings",
+                Foreground = Brushes.White,
+                FontSize = 16,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            stack.Children.Add(header);
+
+            stack.Children.Add(CreateCheckBox(
+                "Shortcuts when pop-up is active",
+                "Arrow keys + PrintScreen while the pop-up is focused",
+                _settings.ShortcutsWhenActive,
+                value =>
+                {
+                    _settings.ShortcutsWhenActive = value;
+                    _settings.Save();
+                }));
+
+            stack.Children.Add(CreateCheckBox(
+                "Shortcuts in standby (Ctrl + arrows)",
+                "Ctrl + arrows work even when the pop-up is in the tray",
+                _settings.ShortcutsInStandby,
+                value =>
+                {
+                    _settings.ShortcutsInStandby = value;
+                    _settings.Save();
+                }));
+
+            stack.Children.Add(CreateCheckBox(
+                "Always on top",
+                "Keep the pop-up above other windows",
+                _settings.AlwaysOnTop,
+                value =>
+                {
+                    _settings.AlwaysOnTop = value;
+                    _settings.Save();
+                    AlwaysOnTopChanged?.Invoke(this, EventArgs.Empty);
+                }));
+
+            var gpuPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+            gpuPanel.Children.Add(new TextBlock
+            {
+                Text = "Aceleração gráfica",
+                Foreground = Brushes.White,
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+
+            var gpuCombo = new ComboBox { Width = 300 };
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "Se disponível (padrão)", Tag = "Auto" });
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "Desativada (software)", Tag = "Disabled" });
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "Forçada", Tag = "Forced" });
+            foreach (ComboBoxItem item in gpuCombo.Items)
+            {
+                if ((item.Tag as string) == _settings.GraphicsAcceleration)
+                {
+                    gpuCombo.SelectedItem = item;
+                    break;
+                }
+            }
+            gpuCombo.SelectionChanged += (s, e) =>
+            {
+                if (gpuCombo.SelectedItem is ComboBoxItem item && item.Tag is string value)
+                {
+                    _settings.GraphicsAcceleration = value;
+                    _settings.Save();
+                }
+            };
+            gpuPanel.Children.Add(gpuCombo);
+            gpuPanel.Children.Add(new TextBlock
+            {
+                Text = "Aplicado ao reiniciar o popup.",
+                Foreground = new SolidColorBrush(Color.FromRgb(150, 150, 150)),
+                FontSize = 10,
+                Margin = new Thickness(0, 3, 0, 0)
+            });
+            stack.Children.Add(gpuPanel);
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Keys (pop-up active):\n  →  Next track        ←  Previous track\n  ↑  Volume +5%       ↓  Volume -5%\n  PrtSc  Take screenshot",
+                Foreground = new SolidColorBrush(Color.FromRgb(170, 170, 170)),
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0)
+            });
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Build: " + BuildProfile.Description,
+                Foreground = new SolidColorBrush(Color.FromRgb(140, 140, 140)),
+                FontSize = 10,
+                Margin = new Thickness(0, 10, 0, 0)
+            });
+
+            border.Child = stack;
+            Content = border;
+        }
+
+        public void ShowNear(Window owner)
+        {
+            Show();
+            Left = owner.Left + (owner.ActualWidth - ActualWidth) / 2;
+            Top = owner.Top + 60;
+        }
+
+        private static CheckBox CreateCheckBox(string text, string tooltip, bool isChecked, Action<bool> onChanged)
+        {
+            var checkBox = new CheckBox
+            {
+                Content = text,
+                ToolTip = tooltip,
+                IsChecked = isChecked,
+                Foreground = new SolidColorBrush(Color.FromRgb(220, 220, 220)),
+                Margin = new Thickness(0, 0, 0, 10),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            checkBox.Checked += (s, e) => onChanged(true);
+            checkBox.Unchecked += (s, e) => onChanged(false);
+            return checkBox;
+        }
+    }
+}
