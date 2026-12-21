@@ -1,5 +1,9 @@
 # YT Music Mini Pop-up
 
+<p align="center">
+  <img src="https://i.ibb.co/JjjLJH5m/YOUTUBE-MINI-POP-UP.jpg" alt="YT Music Mini Pop-up" width="850" />
+</p>
+
 ![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?style=for-the-badge&logo=dotnet&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Engine](https://img.shields.io/badge/Engine-WebView2-0A7CFF?style=for-the-badge&logo=microsoftedge&logoColor=white)
