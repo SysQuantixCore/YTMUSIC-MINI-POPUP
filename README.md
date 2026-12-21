@@ -16,6 +16,7 @@ A lightweight YouTube Music desktop player for Windows. It runs as a small alway
 ## Table of contents
 
 - [Features](#features)
+- [Album-Art Wallpaper](#album-art-wallpaper)
 - [Requirements](#requirements)
 - [Build](#build)
 - [Usage](#usage)
@@ -30,14 +31,42 @@ A lightweight YouTube Music desktop player for Windows. It runs as a small alway
 
 ## Features
 
-- **Compact pop-up player** — 390 × 540 window with a minimal dark chrome and rounded corners.
-- **System tray integration** — left-click to show/hide, right-click for a context menu with playback and account controls.
+- **Compact pop-up player** — 390 × 540 window with a minimal dark chrome, rounded corners, and a unified `en-US` UI. Opens on the **Video** tab by default.
+- **System tray integration** — left-click to show/hide, right-click for a context menu with playback and account controls. Tray icon is loaded from `favicon.ico` in the executable folder (with a generated fallback) and shared as the application icon.
 - **Playback shortcuts** — arrow keys and PrintScreen while the pop-up is focused; optional `Ctrl + arrow` shortcuts while minimized to the tray.
 - **Account state** — detects the signed-in session, keeps the last known state between launches, and exposes Sign In / Sign Out in both the tray menu and the title bar.
 - **Screenshots** — 📷 button or PrintScreen captures the pop-up to `ScreenShots\Screen(MM_DD-HH-MM)-0000.jpg` next to the executable, with a Material-style toast confirmation.
-- **Album-art wallpaper** — optional wallpaper synchronization using the track artwork exposed by the browser Media Session, with high-resolution thumbnail lookup and automatic restore of the original wallpaper.
-- **Settings window** — configurable shortcuts, always-on-top behavior, graphics acceleration mode, and wallpaper option; preferences persist as JSON.
+- **Album-art wallpaper** — automatic or manual ("Set wallpaper" button) synchronization using the track artwork exposed by the browser Media Session, with high-resolution thumbnail lookup and toast confirmations. See [Album-Art Wallpaper](#album-art-wallpaper) for details.
+- **Settings window** — configurable shortcuts, always-on-top behavior, graphics acceleration mode, and wallpaper options; preferences persist as JSON.
 - **Dual build profiles** — a robust x64 build and a low-RAM x86 "lite" build, selectable at build time.
+- **Easter egg** — a Porsche-style **NITRO** button appears in Settings while *"2 MUCH $"* by Don Toliver is playing; clicking it triggers a NITRO toast.
+
+---
+
+## Album-Art Wallpaper
+
+YT Music Mini Pop-up can synchronize your Windows desktop wallpaper with the artwork of the track currently playing on YouTube Music, either automatically on every track change or manually on demand.
+
+### Modes & Controls
+
+| Mode | How to use |
+| :--- | :--- |
+| **Automatic sync** | Enable `UseAlbumArtAsWallpaper` in **Settings** to update the wallpaper automatically whenever the track changes. |
+| **Manual ("Set wallpaper" button)** | Click **Set wallpaper** in **Settings** to apply the most recent track artwork once without turning on automatic synchronization. Click it again to restore the original wallpaper. |
+
+- **Toast confirmations** — reuses the Material-style screenshot toast notification system to confirm both **apply** and **restore** events.
+- **No automatic restore on exit** — closing the app no longer reverts the wallpaper automatically. Restoration happens only by disabling the option or clicking the **Set wallpaper** button again in **Settings**.
+
+### How It Works
+
+1. The embedded browser sends the **Media Session** artwork URL and video ID to the host via `WebMessage`.
+2. The host looks up high-resolution thumbnail variants and renders the best image at the primary screen resolution.
+3. The wallpaper path and style are written directly to `HKCU\Control Panel\Desktop` **before** calling `SPI_SETDESKWALLPAPER` (`SystemParametersInfo`), ensuring Windows **Personalization** recognizes it as the current background.
+
+### Generated Files
+
+- Current wallpaper image: `%LOCALAPPDATA%\YTMusicPopup\Wallpapers\current.jpg`
+- Diagnostics log: `%LOCALAPPDATA%\YTMusicPopup\Wallpapers\wallpaper.log`
 
 ---
 
@@ -96,7 +125,7 @@ build.bat both
 | `Sign In / Sign Out` | Open the sign-in page or end the Google session |
 | ⚙ | Open Settings |
 | 📷 | Capture a screenshot |
-| ⌂ | Return to the YouTube Music home view |
+| ⌂ | Return to the YouTube Music home view (in-page navigation) |
 | — | Minimize to the tray |
 
 ### Keyboard shortcuts
@@ -126,10 +155,10 @@ Preferences are stored in:
 | `ShortcutsWhenActive` | `true` | Arrow keys and PrintScreen while the pop-up is focused |
 | `ShortcutsInStandby` | `false` | `Ctrl + arrow` shortcuts while minimized |
 | `AlwaysOnTop` | `true` | Keep the pop-up above other windows |
-| `UseAlbumArtAsWallpaper` | `false` | Change the Windows wallpaper on every track |
+| `UseAlbumArtAsWallpaper` | `false` | Automatically change the Windows wallpaper on every track |
 | `GraphicsAcceleration` | `Auto` | `Auto`, `Disabled` (software), or `Forced` |
 | `LastKnownLoggedIn` | `false` | Cached session state used at startup |
-| `OriginalWallpaperPath` | `""` | Wallpaper saved before album-art synchronization |
+| `OriginalWallpaperPath` | `""` | Path to the original wallpaper saved before album-art synchronization |
 
 Generated files:
 
@@ -143,12 +172,13 @@ Generated files:
 
 | File | Responsibility |
 | :--- | :--- |
-| `Program.cs` | Entry point, single-instance mutex, system tray |
+| `Program.cs` | Entry point, single-instance mutex, system tray, icon resource handling |
 | `PopupWindow.cs` | Main window, WebView2 host, shortcuts, screenshot, wallpaper, login detection |
-| `SettingsWindow.cs` | Standalone settings window |
-| `ToastWindow.cs` | Toast notification window |
+| `SettingsWindow.cs` | Standalone settings window (including one-shot wallpaper toggle and easter egg) |
+| `ToastWindow.cs` | Reusable toast notification window (screenshots, wallpaper apply/restore, easter egg) |
 | `AppSettings.cs` | JSON-backed preference storage |
 | `BuildProfile.cs` | Runtime differences between x64 and x86 builds |
+| `favicon.ico` | 16×16 application and system tray icon |
 | `build.bat` | Build menu for x64 / x86 / both |
 | `changelog.txt` | Change history |
 
@@ -157,9 +187,11 @@ Generated files:
 ## Architecture notes
 
 - **WebView2 airspace** — WebView2 renders in a child HWND that is always painted above WPF content. Settings and toast notifications therefore use their own top-level windows instead of overlays inside the pop-up.
+- **Navigation & rendering** — the Home button uses in-page navigation to avoid the browser's unsaved-changes dialog. The deprecated `--media-cache-size` flag and request blocking that caused rendering artifacts have been removed.
+- **Icons & resource cleanup** — `favicon.ico` (16×16) is embedded as `ApplicationIcon` for Explorer and file properties, and loaded at runtime for the tray icon. Temporary `HICON` handles, the mutex, and the tray icon are properly released on exit. Folder icons use the Windows default (no `desktop.ini` is generated).
 - **Keyboard input** — a low-level keyboard hook captures shortcuts regardless of which child window has focus; in standby mode only `Ctrl + arrow` is consumed to avoid interfering with other applications.
 - **Login detection** — checks Google session cookies with a DOM fallback, then caches the result to avoid showing the wrong button at startup.
-- **Wallpaper synchronization** — the browser posts the Media Session artwork URL and video ID to the host via WebMessage. The host tries high-resolution thumbnail variants, renders the best image at the current screen resolution, and applies it through `SystemParametersInfo`.
+- **Wallpaper synchronization** — the browser posts the Media Session artwork URL, video ID, and track metadata to the host via `WebMessage`. The host tries high-resolution thumbnail variants, renders the best image at the current screen resolution, writes the wallpaper path/style to `HKCU\Control Panel\Desktop`, and applies it via `SPI_SETDESKWALLPAPER` (`SystemParametersInfo`) so Windows Personalization recognizes it as the current background. The wallpaper is not restored automatically on exit; restoration is triggered manually via Settings.
 - **Build profiles** — the x86 build reduces the HTTP disk cache and renderer process count, and disables extra background features for low-memory devices.
 
 ---
@@ -169,8 +201,8 @@ Generated files:
 | Symptom | What to check |
 | :--- | :--- |
 | Pop-up stays black | Install the Edge WebView2 Runtime and restart the app |
-| Wallpaper looks blurry | Inspect `wallpaper.log` for the selected source resolution |
-| Wallpaper did not return to normal | Disable the option in Settings or exit the app; it restores the saved wallpaper |
+| Wallpaper looks blurry | Inspect `wallpaper.log` for the selected source thumbnail resolution |
+| Wallpaper did not return to normal | Disable the option or click **"Set wallpaper"** again in Settings to restore the saved wallpaper (it is no longer restored automatically on exit) |
 | Screenshot was not saved | The executable folder may be read-only (for example under `Program Files`) |
 | Shortcuts do nothing | Confirm they are enabled in Settings |
 | Build fails with a missing `obj\...editorconfig` | A parallel build deleted `obj`; run only one build at a time |
@@ -182,7 +214,7 @@ Generated files:
 
 - Mica/Acrylic backdrop, Windows SMTC integration, and ARM64 builds are **not** implemented.
 - The app is framework-dependent and requires the .NET 8 Desktop Runtime.
-- Playback controls and login detection rely on YouTube Music's DOM/Media Session and may need updates if the site changes its markup.
+- Playback controls, login detection, and track-based triggers rely on YouTube Music's DOM/Media Session and may need updates if the site changes its markup.
 - Wallpaper replacement applies one image to all monitors and uses the primary screen resolution.
 
 ---
