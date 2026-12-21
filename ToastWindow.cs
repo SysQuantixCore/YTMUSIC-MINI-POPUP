@@ -17,7 +17,7 @@ namespace YTMusicPopup
     {
         private readonly DispatcherTimer _timer;
 
-        public ToastWindow(string message)
+        public ToastWindow(string message, string icon = "📷")
         {
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -46,7 +46,7 @@ namespace YTMusicPopup
             var panel = new StackPanel { Orientation = Orientation.Horizontal };
             panel.Children.Add(new TextBlock
             {
-                Text = "📷",
+                Text = icon,
                 FontSize = 15,
                 Margin = new Thickness(0, 0, 9, 0),
                 VerticalAlignment = VerticalAlignment.Center

@@ -1,8 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Linq;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -22,6 +27,7 @@ using EncoderParameters = System.Drawing.Imaging.EncoderParameters;
 using Graphics = System.Drawing.Graphics;
 using ImageCodecInfo = System.Drawing.Imaging.ImageCodecInfo;
 using ImageFormat = System.Drawing.Imaging.ImageFormat;
+using DrawingImage = System.Drawing.Image;
 using Color = System.Windows.Media.Color;
 using Cursors = System.Windows.Input.Cursors;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
@@ -42,6 +48,15 @@ namespace YTMusicPopup
         private bool _isLoggedIn = false;
         private int _screenshotIndex = 0;
         private bool _trimmedForProfile = false;
+        private static readonly HttpClient _httpClient = new();
+        private string? _lastWallpaperArtUrl;
+        private string? _lastAlbumArtUrl;
+        private string _lastVideoId = "";
+        private string _currentTitle = "";
+        private string _currentArtist = "";
+        private bool _nitroActive = false;
+        private bool _wallpaperApplied = false;
+        private bool _manualWallpaperApplied = false;
 
         private const int WH_KEYBOARD_LL = 13;
         private const int WM_KEYDOWN = 0x0100;
@@ -94,6 +109,19 @@ namespace YTMusicPopup
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+        private const uint SPI_SETDESKWALLPAPER = 0x0014;
+        private const uint SPI_GETDESKWALLPAPER = 0x0073;
+        private const uint SPIF_UPDATEINIFILE = 0x01;
+        private const uint SPIF_SENDCHANGE = 0x02;
+
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWallpaper(uint action, uint param, string value, uint flags);
+
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWallpaper(uint action, uint param, StringBuilder value, uint flags);
 
         public PopupWindow()
         {
@@ -286,6 +314,243 @@ namespace YTMusicPopup
             return bar;
         }
 
+        private static IEnumerable<string> GetArtUrlCandidates(string url, string videoId)
+        {
+            // Best quality: YouTube's own video thumbnails (up to 1280x720)
+            if (!string.IsNullOrWhiteSpace(videoId))
+            {
+                foreach (string name in new[] { "maxresdefault", "sddefault", "hq720", "hqdefault" })
+                    yield return $"https://i.ytimg.com/vi/{videoId}/{name}.jpg";
+            }
+
+            yield return url;
+
+            if (Regex.IsMatch(url, @"i\.ytimg\.com|img\.youtube\.com", RegexOptions.IgnoreCase))
+            {
+                foreach (string name in new[] { "maxresdefault", "sddefault", "hq720", "hqdefault" })
+                {
+                    yield return Regex.Replace(
+                        url,
+                        @"/(?:maxresdefault|sddefault|hq720|hqdefault|mqdefault|default|0|1|2|3)\.jpg",
+                        "/" + name + ".jpg",
+                        RegexOptions.IgnoreCase);
+                }
+            }
+            else
+            {
+                // Google user content thumbnails: ask for the largest size
+                string baseUrl = Regex.Replace(url, @"=[sw]\d+.*$", "", RegexOptions.IgnoreCase);
+                foreach (string size in new[] { "s2000", "s1200", "w2000-h2000-l90-rj", "w1200-h1200-l90-rj" })
+                    yield return baseUrl + "=" + size;
+            }
+        }
+
+        private async Task ApplyAlbumArtWallpaperAsync(string url, string videoId, bool force = false)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return;
+            if (!force && !_settings.UseAlbumArtAsWallpaper) return;
+            if (!force && url == _lastWallpaperArtUrl) return;
+            _lastWallpaperArtUrl = url;
+
+            byte[]? bestImage = null;
+            int bestArea = 0;
+
+            var screen = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new System.Drawing.Rectangle(0, 0, 1920, 1080);
+            int targetWidth = screen.Width;
+            int targetHeight = screen.Height;
+
+            try
+            {
+                foreach (string candidate in GetArtUrlCandidates(url, videoId).Distinct())
+                {
+                    try
+                    {
+                        byte[] bytes = await _httpClient.GetByteArrayAsync(candidate);
+                        using var stream = new MemoryStream(bytes);
+                        using DrawingImage decoded = DrawingImage.FromStream(stream);
+
+                        int area = decoded.Width * decoded.Height;
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            bestImage = bytes;
+                        }
+                        if (decoded.Width >= targetWidth) break;
+                    }
+                    catch
+                    {
+                        // Try the next URL variant
+                    }
+                }
+
+                if (bestImage == null) return;
+
+                string folder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "YTMusicPopup", "Wallpapers");
+                Directory.CreateDirectory(folder);
+
+                string path = Path.Combine(folder, "current.jpg");
+                using var source = new MemoryStream(bestImage);
+                using DrawingImage decodedBest = DrawingImage.FromStream(source);
+
+                // Render at the actual screen resolution using high-quality resampling
+                using var final = new Bitmap(targetWidth, targetHeight, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                using var graphics = Graphics.FromImage(final);
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                graphics.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+
+                double scale = Math.Max(
+                    (double)targetWidth / decodedBest.Width,
+                    (double)targetHeight / decodedBest.Height);
+                int drawWidth = (int)Math.Ceiling(decodedBest.Width * scale);
+                int drawHeight = (int)Math.Ceiling(decodedBest.Height * scale);
+                graphics.DrawImage(decodedBest,
+                    (targetWidth - drawWidth) / 2,
+                    (targetHeight - drawHeight) / 2,
+                    drawWidth, drawHeight);
+
+                ImageCodecInfo jpegCodec = ImageCodecInfo.GetImageEncoders()
+                    .First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
+                using var encoderParams = new EncoderParameters(1);
+                encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, 95L);
+                final.Save(path, jpegCodec, encoderParams);
+
+                SetDesktopWallpaper(path, "10", "0");
+                _wallpaperApplied = true;
+
+                try
+                {
+                    File.AppendAllText(Path.Combine(folder, "wallpaper.log"),
+                        $"{DateTime.Now:HH:mm:ss} source={url} videoId={videoId} " +
+                        $"best={decodedBest.Width}x{decodedBest.Height} saved={targetWidth}x{targetHeight}" + Environment.NewLine);
+                }
+                catch { }
+            }
+            catch
+            {
+                // Network or wallpaper failures must not affect playback
+            }
+        }
+
+        private void CaptureOriginalWallpaperIfNeeded()
+        {
+            if (!string.IsNullOrEmpty(_settings.OriginalWallpaperPath)) return;
+
+            var buffer = new StringBuilder(260);
+            if (GetWallpaper(SPI_GETDESKWALLPAPER, (uint)buffer.Capacity, buffer, 0))
+            {
+                _settings.OriginalWallpaperPath = buffer.ToString();
+
+                try
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey("Control Panel\\Desktop");
+                    if (key != null)
+                    {
+                        _settings.OriginalWallpaperStyle = key.GetValue("WallpaperStyle") as string ?? "10";
+                        _settings.OriginalTileWallpaper = key.GetValue("TileWallpaper") as string ?? "0";
+                    }
+                }
+                catch { }
+
+                _settings.Save();
+            }
+        }
+
+        private static void SetDesktopWallpaper(string path, string style, string tile)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey("Control Panel\\Desktop", true);
+                if (key != null)
+                {
+                    key.SetValue("Wallpaper", path, RegistryValueKind.String);
+                    key.SetValue("WallpaperStyle", style, RegistryValueKind.String);
+                    key.SetValue("TileWallpaper", tile, RegistryValueKind.String);
+                }
+            }
+            catch { }
+
+            SetWallpaper(SPI_SETDESKWALLPAPER, 0, path, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        }
+
+        private async void OnWallpaperOptionChanged(bool enabled)
+        {
+            if (enabled)
+            {
+                CaptureOriginalWallpaperIfNeeded();
+
+                // The page only posts the artwork when the track changes, so reapply it now
+                if (!string.IsNullOrEmpty(_lastAlbumArtUrl))
+                {
+                    _lastWallpaperArtUrl = null;
+                    await ApplyAlbumArtWallpaperAsync(_lastAlbumArtUrl, _lastVideoId);
+                }
+            }
+            else if (_wallpaperApplied)
+            {
+                RestoreWallpaper();
+            }
+        }
+
+        private async void OnSetLastWallpaperRequested()
+        {
+            if (_manualWallpaperApplied)
+            {
+                RestoreWallpaper();
+                ShowToast("Original wallpaper restored", "🖼️");
+                return;
+            }
+
+            if (string.IsNullOrEmpty(_lastAlbumArtUrl))
+            {
+                ShowToast("No album art available yet", "⚠️");
+                return;
+            }
+
+            CaptureOriginalWallpaperIfNeeded();
+            _lastWallpaperArtUrl = null;
+            await ApplyAlbumArtWallpaperAsync(_lastAlbumArtUrl, _lastVideoId, force: true);
+
+            if (_wallpaperApplied)
+            {
+                _manualWallpaperApplied = true;
+                ShowToast("Wallpaper set to last album art", "🖼️");
+            }
+            else
+            {
+                ShowToast("Could not set the wallpaper", "⚠️");
+            }
+        }
+
+        private void RestoreWallpaper()
+        {
+            string original = _settings.OriginalWallpaperPath;
+            if (!string.IsNullOrEmpty(original) && File.Exists(original))
+                SetDesktopWallpaper(original, _settings.OriginalWallpaperStyle, _settings.OriginalTileWallpaper);
+
+            _wallpaperApplied = false;
+            _manualWallpaperApplied = false;
+            _lastWallpaperArtUrl = null;
+        }
+
+        private bool IsNitroTrack()
+        {
+            return _currentTitle.IndexOf("2 MUCH", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   _currentArtist.IndexOf("Don Toliver", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private void UpdateNitroState()
+        {
+            bool active = IsNitroTrack();
+            if (active == _nitroActive) return;
+
+            _nitroActive = active;
+            _settingsWindow?.SetNitroVisible(active);
+        }
+
         private void OpenSettings()
         {
             if (_settingsWindow?.IsVisible == true)
@@ -296,6 +561,10 @@ namespace YTMusicPopup
 
             _settingsWindow = new SettingsWindow(_settings);
             _settingsWindow.AlwaysOnTopChanged += (s, e) => Topmost = _settings.AlwaysOnTop;
+            _settingsWindow.WallpaperOptionChanged += (s, enabled) => OnWallpaperOptionChanged(enabled);
+            _settingsWindow.SetLastWallpaperRequested += (s, e) => OnSetLastWallpaperRequested();
+            _settingsWindow.NitroRequested += (s, e) => ShowToast("NITRO activated!", "🏎️");
+            _settingsWindow.SetNitroVisible(_nitroActive);
             _settingsWindow.Closed += (s, e) =>
             {
                 if (ReferenceEquals(_settingsWindow, s))
@@ -305,12 +574,12 @@ namespace YTMusicPopup
             _settingsWindow.ShowNear(this);
         }
 
-        private void ShowToast(string message)
+        private void ShowToast(string message, string icon = "📷")
         {
             try
             {
                 _toast?.Close();
-                _toast = new ToastWindow(message);
+                _toast = new ToastWindow(message, icon);
                 _toast.ShowNear(this);
             }
             catch { }
@@ -451,6 +720,35 @@ namespace YTMusicPopup
                 ReleaseKeepOpenAfterDelay(2500);
             };
 
+            // Receive the album art URL sent by the injected script
+            _webView.CoreWebView2.WebMessageReceived += async (s, e) =>
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(e.WebMessageAsJson);
+                    if (doc.RootElement.TryGetProperty("type", out JsonElement type) &&
+                        type.GetString() == "albumart" &&
+                        doc.RootElement.TryGetProperty("url", out JsonElement url))
+                    {
+                        string videoId = doc.RootElement.TryGetProperty("videoId", out JsonElement id)
+                            ? id.GetString() ?? ""
+                            : "";
+                        string artUrl = url.GetString() ?? "";
+                        _lastAlbumArtUrl = artUrl;
+                        _lastVideoId = videoId;
+                        _currentTitle = doc.RootElement.TryGetProperty("title", out JsonElement titleEl)
+                            ? titleEl.GetString() ?? ""
+                            : "";
+                        _currentArtist = doc.RootElement.TryGetProperty("artist", out JsonElement artistEl)
+                            ? artistEl.GetString() ?? ""
+                            : "";
+                        UpdateNitroState();
+                        await ApplyAlbumArtWallpaperAsync(artUrl, videoId);
+                    }
+                }
+                catch { }
+            };
+
             _webView.CoreWebView2.NavigationCompleted += async (s, e) =>
             {
                 string currentUrl = _webView.CoreWebView2.Source ?? "";
@@ -523,6 +821,26 @@ namespace YTMusicPopup
                         }
                     }, 400);
                 });
+            ");
+
+            // Send the current Media Session artwork (album cover) to the host
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+                let lastTrackKey = null;
+                setInterval(() => {
+                    if (window.location.hostname !== 'music.youtube.com') return;
+                    const media = navigator.mediaSession && navigator.mediaSession.metadata;
+                    const art = media && media.artwork && media.artwork[0] && media.artwork[0].src;
+                    const title = (media && media.title) || '';
+                    const artist = (media && media.artist) || '';
+                    const key = art + '|' + title + '|' + artist;
+                    if (art && key !== lastTrackKey) {
+                        lastTrackKey = key;
+                        const videoId = new URLSearchParams(location.search).get('v') || '';
+                        window.chrome.webview.postMessage({
+                            type: 'albumart', url: art, videoId: videoId, title: title, artist: artist
+                        });
+                    }
+                }, 1500);
             ");
 
             _webView.CoreWebView2.Navigate("https://music.youtube.com");
@@ -768,6 +1086,8 @@ namespace YTMusicPopup
             }
             _keyboardProc = null;
 
+            // Keep the wallpaper applied after the app closes; it is restored only
+            // when the user disables the option or clicks "Set wallpaper" again.
             _settingsWindow?.Close();
             _toast?.Close();
             _webView?.Dispose();

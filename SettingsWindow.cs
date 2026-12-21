@@ -23,6 +23,14 @@ namespace YTMusicPopup
 
         public event EventHandler? AlwaysOnTopChanged;
 
+        public event EventHandler<bool>? WallpaperOptionChanged;
+
+        public event EventHandler? SetLastWallpaperRequested;
+
+        public event EventHandler? NitroRequested;
+
+        private readonly Button _nitroButton;
+
         public SettingsWindow(AppSettings settings)
         {
             _settings = settings;
@@ -112,19 +120,66 @@ namespace YTMusicPopup
                     AlwaysOnTopChanged?.Invoke(this, EventArgs.Empty);
                 }));
 
+            var wallpaperRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var setLastButton = new Button
+            {
+                Content = "Set wallpaper",
+                ToolTip = "Set the most recent album art as the current desktop wallpaper (click again to restore)",
+                Height = 22,
+                Padding = new Thickness(8, 0, 8, 0),
+                FontSize = 10,
+                Background = new SolidColorBrush(Color.FromRgb(60, 60, 60)),
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            setLastButton.Click += (s, e) => SetLastWallpaperRequested?.Invoke(this, EventArgs.Empty);
+            DockPanel.SetDock(setLastButton, Dock.Right);
+            wallpaperRow.Children.Add(setLastButton);
+            wallpaperRow.Children.Add(CreateCheckBox(
+                "Use album art as wallpaper",
+                "Changes the Windows wallpaper on every track",
+                _settings.UseAlbumArtAsWallpaper,
+                value =>
+                {
+                    _settings.UseAlbumArtAsWallpaper = value;
+                    _settings.Save();
+                    WallpaperOptionChanged?.Invoke(this, value);
+                }));
+            stack.Children.Add(wallpaperRow);
+
+            _nitroButton = new Button
+            {
+                Content = "NITRO",
+                Visibility = Visibility.Collapsed,
+                Height = 28,
+                Margin = new Thickness(0, 2, 0, 10),
+                Background = new SolidColorBrush(Color.FromRgb(12, 12, 12)),
+                Foreground = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(225, 0, 35)),
+                BorderThickness = new Thickness(1, 0, 4, 0),
+                FontSize = 13,
+                FontWeight = FontWeights.ExtraBold,
+                FontStyle = FontStyles.Italic,
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = "Easter egg"
+            };
+            _nitroButton.Click += (s, e) => NitroRequested?.Invoke(this, EventArgs.Empty);
+            stack.Children.Add(_nitroButton);
+
             var gpuPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
             gpuPanel.Children.Add(new TextBlock
             {
-                Text = "Aceleração gráfica",
+                Text = "Graphics acceleration",
                 Foreground = Brushes.White,
                 FontSize = 12,
                 Margin = new Thickness(0, 0, 0, 4)
             });
 
             var gpuCombo = new ComboBox { Width = 300 };
-            gpuCombo.Items.Add(new ComboBoxItem { Content = "Se disponível (padrão)", Tag = "Auto" });
-            gpuCombo.Items.Add(new ComboBoxItem { Content = "Desativada (software)", Tag = "Disabled" });
-            gpuCombo.Items.Add(new ComboBoxItem { Content = "Forçada", Tag = "Forced" });
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "If available (default)", Tag = "Auto" });
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "Disabled (software)", Tag = "Disabled" });
+            gpuCombo.Items.Add(new ComboBoxItem { Content = "Forced", Tag = "Forced" });
             foreach (ComboBoxItem item in gpuCombo.Items)
             {
                 if ((item.Tag as string) == _settings.GraphicsAcceleration)
@@ -144,7 +199,7 @@ namespace YTMusicPopup
             gpuPanel.Children.Add(gpuCombo);
             gpuPanel.Children.Add(new TextBlock
             {
-                Text = "Aplicado ao reiniciar o popup.",
+                Text = "Applied after restarting the popup.",
                 Foreground = new SolidColorBrush(Color.FromRgb(150, 150, 150)),
                 FontSize = 10,
                 Margin = new Thickness(0, 3, 0, 0)
@@ -170,6 +225,11 @@ namespace YTMusicPopup
 
             border.Child = stack;
             Content = border;
+        }
+
+        public void SetNitroVisible(bool visible)
+        {
+            _nitroButton.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         }
 
         public void ShowNear(Window owner)

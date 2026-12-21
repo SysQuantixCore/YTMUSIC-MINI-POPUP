@@ -14,6 +14,14 @@ namespace YTMusicPopup
         // Auto = use GPU if available, Disabled = software rendering, Forced = ignore GPU blocklist
         public string GraphicsAcceleration { get; set; } = "Auto";
 
+        public bool UseAlbumArtAsWallpaper { get; set; } = false;
+
+        public string OriginalWallpaperPath { get; set; } = "";
+
+        public string OriginalWallpaperStyle { get; set; } = "10";
+
+        public string OriginalTileWallpaper { get; set; } = "0";
+
         public bool LastKnownLoggedIn { get; set; }
 
         private static string SettingsPath => Path.Combine(

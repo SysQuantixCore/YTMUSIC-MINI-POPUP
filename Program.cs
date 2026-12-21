@@ -1,5 +1,7 @@
 using System;
 using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Forms;
@@ -14,6 +16,11 @@ namespace YTMusicPopup
         private static NotifyIcon? _trayIcon;
         private static PopupWindow? _popupWindow;
         private static ToolStripMenuItem? _authMenuItem;
+        private static Icon? _trayIconImage;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
 
         [STAThread]
         public static void Main()
@@ -23,32 +30,41 @@ namespace YTMusicPopup
 
             if (!createdNew)
             {
+                _mutex.Dispose();
                 return;
             }
 
-            var app = new Application
+            try
             {
-                ShutdownMode = ShutdownMode.OnExplicitShutdown
-            };
+                var app = new Application
+                {
+                    ShutdownMode = ShutdownMode.OnExplicitShutdown
+                };
 
-            SetupTrayIcon(app);
+                SetupTrayIcon(app);
 
-            _popupWindow = new PopupWindow();
-            _popupWindow.LoginStateChanged += (s, e) => UpdateAuthMenuItem();
-            _popupWindow.Show();
-            _popupWindow.PositionNearTray();
+                _popupWindow = new PopupWindow();
+                _popupWindow.LoginStateChanged += (s, e) => UpdateAuthMenuItem();
+                _popupWindow.Show();
+                _popupWindow.PositionNearTray();
 
-            app.Run();
-
-            _trayIcon?.Dispose();
-            _mutex.ReleaseMutex();
+                app.Run();
+            }
+            finally
+            {
+                _trayIcon?.Dispose();
+                _trayIconImage?.Dispose();
+                _mutex.ReleaseMutex();
+                _mutex.Dispose();
+            }
         }
 
         private static void SetupTrayIcon(Application app)
         {
+            _trayIconImage = LoadTrayIcon();
             _trayIcon = new NotifyIcon
             {
-                Icon = CreateMinimalMusicIcon(),
+                Icon = _trayIconImage,
                 Visible = true,
                 Text = "YouTube Music Mini"
             };
@@ -124,25 +140,51 @@ namespace YTMusicPopup
             }
         }
 
+        private static Icon LoadTrayIcon()
+        {
+            string iconPath = Path.Combine(AppContext.BaseDirectory, "favicon.ico");
+            if (File.Exists(iconPath))
+            {
+                try
+                {
+                    return new Icon(iconPath);
+                }
+                catch
+                {
+                    // Fall back to the built-in icon if the file is invalid
+                }
+            }
+            return CreateMinimalMusicIcon();
+        }
+
         private static Icon CreateMinimalMusicIcon()
         {
-            using var bitmap = new Bitmap(32, 32);
+            using var bitmap = new Bitmap(16, 16);
             using var g = Graphics.FromImage(bitmap);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
 
             using var brush = new SolidBrush(Color.FromArgb(255, 0, 51));
-            g.FillEllipse(brush, 2, 2, 28, 28);
+            g.FillEllipse(brush, 1, 1, 14, 14);
 
             using var whiteBrush = new SolidBrush(Color.White);
             Point[] playTriangle = {
-                new Point(13, 10),
-                new Point(13, 22),
-                new Point(23, 16)
+                new Point(7, 5),
+                new Point(7, 11),
+                new Point(12, 8)
             };
             g.FillPolygon(whiteBrush, playTriangle);
 
-            return Icon.FromHandle(bitmap.GetHicon());
+            IntPtr handle = bitmap.GetHicon();
+            try
+            {
+                using var temp = Icon.FromHandle(handle);
+                return (Icon)temp.Clone();
+            }
+            finally
+            {
+                DestroyIcon(handle);
+            }
         }
     }
 }
