@@ -55,6 +55,7 @@ namespace YTMusicPopup
         private string _currentTitle = "";
         private string _currentArtist = "";
         private bool _nitroActive = false;
+        private string? _nitroResumeUrl = null;
         private bool _wallpaperApplied = false;
         private bool _manualWallpaperApplied = false;
 
@@ -545,10 +546,20 @@ namespace YTMusicPopup
         private void UpdateNitroState()
         {
             bool active = IsNitroTrack();
+
+            // Discovering the easter egg permanently unlocks NITRO. From then on
+            // the button stays available and the DSP applies to every song/video.
+            if (active && !_settings.NitroUnlocked)
+            {
+                _settings.NitroUnlocked = true;
+                _settings.Save();
+                ShowToast("NITRO unlocked\navailable for all media", "🏎️");
+            }
+
             if (active == _nitroActive) return;
 
             _nitroActive = active;
-            _settingsWindow?.SetNitroVisible(active);
+            _settingsWindow?.SetNitroVisible(active || _settings.NitroUnlocked);
         }
 
         private void OpenSettings()
@@ -563,8 +574,9 @@ namespace YTMusicPopup
             _settingsWindow.AlwaysOnTopChanged += (s, e) => Topmost = _settings.AlwaysOnTop;
             _settingsWindow.WallpaperOptionChanged += (s, enabled) => OnWallpaperOptionChanged(enabled);
             _settingsWindow.SetLastWallpaperRequested += (s, e) => OnSetLastWallpaperRequested();
-            _settingsWindow.NitroRequested += (s, e) => ShowToast("NITRO activated!", "🏎️");
-            _settingsWindow.SetNitroVisible(_nitroActive);
+            _settingsWindow.NitroRequested += (s, e) => ToggleNitroAudio();
+            _settingsWindow.SetNitroVisible(_nitroActive || _settings.NitroUnlocked);
+            _settingsWindow.SetNitroAudioActive(_settings.NitroAudioEnabled);
             _settingsWindow.Closed += (s, e) =>
             {
                 if (ReferenceEquals(_settingsWindow, s))
@@ -669,14 +681,29 @@ namespace YTMusicPopup
                 "YTMusicPopup_Profile"
             );
 
-            string gpuArgs = _settings.GraphicsAcceleration switch
+            // NITRO requires the GPU path; never emit --disable-gpu while it is on.
+            string gpuArgs;
+            if (_settings.NitroAudioEnabled)
             {
-                "Disabled" => " --disable-gpu",
-                "Forced" => " --ignore-gpu-blocklist --enable-gpu-rasterization",
-                _ => ""
-            };
+                gpuArgs = "";
+            }
+            else
+            {
+                gpuArgs = _settings.GraphicsAcceleration switch
+                {
+                    "Disabled" => " --disable-gpu",
+                    "Forced" => " --ignore-gpu-blocklist --enable-gpu-rasterization",
+                    _ => ""
+                };
+            }
 
-            string rendererLimit = BuildProfile.Is64Bit ? "" : " --renderer-process-limit=2";
+            string nitroArgs = _settings.NitroAudioEnabled
+                ? BuildProfile.NitroAudioArgs + BuildProfile.NitroRendererLimit
+                : "";
+
+            string rendererLimit = BuildProfile.Is64Bit || _settings.NitroAudioEnabled
+                ? ""
+                : " --renderer-process-limit=2";
 
             var options = new CoreWebView2EnvironmentOptions
             {
@@ -693,7 +720,8 @@ namespace YTMusicPopup
                     "--disable-breakpad " +
                     "--disk-cache-size=" + BuildProfile.DiskCacheBytes +
                     rendererLimit +
-                    gpuArgs
+                    gpuArgs +
+                    nitroArgs
             };
 
             return CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
@@ -704,13 +732,179 @@ namespace YTMusicPopup
             var env = await (_environmentTask ??= CreateWebViewEnvironmentAsync());
             await _webView.EnsureCoreWebView2Async(env);
 
-            var settings = _webView.CoreWebView2.Settings;
-            settings.AreDefaultContextMenusEnabled = false;
-            settings.AreDevToolsEnabled = false;
-            settings.IsStatusBarEnabled = false;
-            settings.IsZoomControlEnabled = false;
-            settings.IsSwipeNavigationEnabled = false;
+            WireWebViewEvents();
 
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+                window.addEventListener('DOMContentLoaded', () => {
+                    if (window.location.hostname !== 'music.youtube.com') return;
+
+                    const style = document.createElement('style');
+                    style.innerHTML = `
+                        #guide, tp-yt-app-drawer { display: none !important; }
+                        ::-webkit-scrollbar { width: 4px; }
+                        ::-webkit-scrollbar-thumb { background: #444; border-radius: 2px; }
+
+                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom,
+                        .ytp-gradient-top, ytmusic-player-bar {
+                            opacity: 1 !important;
+                            visibility: visible !important;
+                        }
+                        .ytp-idle .ytp-chrome-bottom, .ytp-idle .ytp-chrome-top {
+                            opacity: 1 !important;
+                            visibility: visible !important;
+                        }
+
+                        /* Block stray clicks on video surface so pausing cannot resume unexpectedly */
+                        #song-video { pointer-events: none !important; }
+                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-chrome-controls,
+                        .ytp-button, ytmusic-player-bar { pointer-events: auto !important; }
+                    `;
+                    document.head.appendChild(style);
+
+                    setInterval(() => {
+                        const player = document.querySelector('#movie_player');
+                        if (player) player.classList.remove('ytp-idle');
+                    }, 700);
+
+                    // Switch to the video tab by default instead of static album art
+                    let attempts = 0;
+                    const viewTimer = setInterval(() => {
+                        if (window.__ytmDefaultViewApplied || attempts++ > 12) {
+                            clearInterval(viewTimer);
+                            return;
+                        }
+                        const tabs = document.querySelectorAll('[role=tab], tp-yt-paper-tab');
+                        for (const tab of tabs) {
+                            const text = (tab.innerText || tab.textContent || '').trim().toLowerCase();
+                            if (text !== 'video' && text !== 'vÍdeo') continue;
+
+                            window.__ytmDefaultViewApplied = true;
+                            const selected = tab.getAttribute('aria-selected') === 'true' ||
+                                             tab.classList.contains('iron-selected');
+                            if (!selected) tab.click();
+                            clearInterval(viewTimer);
+                            break;
+                        }
+                    }, 400);
+                });
+            ");
+
+            // Send the current Media Session artwork (album cover) to the host
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+                let lastTrackKey = null;
+                setInterval(() => {
+                    if (window.location.hostname !== 'music.youtube.com') return;
+                    const media = navigator.mediaSession && navigator.mediaSession.metadata;
+                    const art = media && media.artwork && media.artwork[0] && media.artwork[0].src;
+                    const title = (media && media.title) || '';
+                    const artist = (media && media.artist) || '';
+                    const key = art + '|' + title + '|' + artist;
+                    if (art && key !== lastTrackKey) {
+                        lastTrackKey = key;
+                        const videoId = new URLSearchParams(location.search).get('v') || '';
+                        window.chrome.webview.postMessage({
+                            type: 'albumart', url: art, videoId: videoId, title: title, artist: artist
+                        });
+                    }
+                }, 1500);
+            ");
+
+            // NITRO audio graph: compressor + 3-band EQ inserted on the media element.
+            // Once unlocked it follows the current <video> element, so it keeps
+            // processing every song and video even when YouTube replaces the player.
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+                window.__ytmNitro = {
+                    enabled: " + (_settings.NitroAudioEnabled ? "true" : "false") + @",
+                    ctx: null,
+                    source: null,
+                    video: null,
+                    compressor: null,
+                    low: null,
+                    mid: null,
+                    high: null,
+
+                    ensureSource: function () {
+                        const Ctx = window.AudioContext || window.webkitAudioContext;
+                        if (!Ctx) return false;
+
+                        const video = document.querySelector('video');
+                        if (!video) return false;
+
+                        if (!this.ctx) {
+                            this.ctx = new Ctx();
+
+                            this.low = this.ctx.createBiquadFilter();
+                            this.low.type = 'lowshelf';
+                            this.low.frequency.value = 180;
+                            this.low.gain.value = 3;
+
+                            this.mid = this.ctx.createBiquadFilter();
+                            this.mid.type = 'peaking';
+                            this.mid.frequency.value = 1200;
+                            this.mid.Q.value = 0.9;
+                            this.mid.gain.value = -1.5;
+
+                            this.high = this.ctx.createBiquadFilter();
+                            this.high.type = 'highshelf';
+                            this.high.frequency.value = 6000;
+                            this.high.gain.value = 2.5;
+
+                            this.compressor = this.ctx.createDynamicsCompressor();
+                            this.compressor.threshold.value = -18;
+                            this.compressor.knee.value = 12;
+                            this.compressor.ratio.value = 4;
+                            this.compressor.attack.value = 0.004;
+                            this.compressor.release.value = 0.18;
+
+                            this.low.connect(this.mid);
+                            this.mid.connect(this.high);
+                            this.high.connect(this.compressor);
+                            this.compressor.connect(this.ctx.destination);
+                        }
+
+                        // YouTube swaps the <video> element between tracks/videos.
+                        // createMediaElementSource can only be called once per element,
+                        // so rebind when the element changes.
+                        if (this.video !== video) {
+                            if (this.source) {
+                                try { this.source.disconnect(); } catch (e) { }
+                            }
+                            this.video = video;
+                            this.source = this.ctx.createMediaElementSource(video);
+                            this.source.connect(this.low);
+                        }
+
+                        if (this.ctx.state === 'suspended') this.ctx.resume();
+                        return true;
+                    },
+
+                    apply: function (on) {
+                        this.enabled = on;
+                        if (on && !this.ensureSource()) return false;
+                        if (!this.ctx) return false;
+
+                        this.compressor.threshold.value = on ? -18 : 0;
+                        this.compressor.ratio.value = on ? 4 : 1;
+                        this.low.gain.value = on ? 3 : 0;
+                        this.mid.gain.value = on ? -1.5 : 0;
+                        this.high.gain.value = on ? 2.5 : 0;
+                        return true;
+                    }
+                };
+
+                setInterval(() => {
+                    if (!window.__ytmNitro.enabled) return;
+                    window.__ytmNitro.ensureSource();
+                }, 1500);
+            ");
+
+            string target = _nitroResumeUrl ?? "https://music.youtube.com";
+            _nitroResumeUrl = null;
+            _webView.CoreWebView2.Navigate(target);
+        }
+
+        private void WireWebViewEvents()
+        {
             // Keep popup open while native JS dialogs (e.g. beforeunload) are active
             _webView.CoreWebView2.ScriptDialogOpening += (s, e) =>
             {
@@ -767,83 +961,43 @@ namespace YTMusicPopup
                     }
                 }
             };
+        }
 
-            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
-                window.addEventListener('DOMContentLoaded', () => {
-                    if (window.location.hostname !== 'music.youtube.com') return;
+        private async void ToggleNitroAudio()
+        {
+            bool enable = !_settings.NitroAudioEnabled;
+            _settings.NitroAudioEnabled = enable;
+            _settings.Save();
+            _settingsWindow?.SetNitroAudioActive(enable);
 
-                    const style = document.createElement('style');
-                    style.innerHTML = `
-                        #guide, tp-yt-app-drawer { display: none !important; }
-                        ::-webkit-scrollbar { width: 4px; }
-                        ::-webkit-scrollbar-thumb { background: #444; border-radius: 2px; }
+            bool applied = false;
+            try
+            {
+                if (_webView.CoreWebView2 != null)
+                {
+                    string script = "window.__ytmNitro && window.__ytmNitro.apply(" +
+                                    (enable ? "true" : "false") + ");";
+                    string result = await _webView.CoreWebView2.ExecuteScriptAsync(script);
+                    applied = result.Contains("true");
+                }
+            }
+            catch { }
 
-                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom,
-                        .ytp-gradient-top, ytmusic-player-bar {
-                            opacity: 1 !important;
-                            visibility: visible !important;
-                        }
-                        .ytp-idle .ytp-chrome-bottom, .ytp-idle .ytp-chrome-top {
-                            opacity: 1 !important;
-                            visibility: visible !important;
-                        }
-
-                        /* Block stray clicks on video surface so pausing cannot resume unexpectedly */
-                        #song-video { pointer-events: none !important; }
-                        .ytp-chrome-bottom, .ytp-chrome-top, .ytp-chrome-controls,
-                        .ytp-button, ytmusic-player-bar { pointer-events: auto !important; }
-                    `;
-                    document.head.appendChild(style);
-
-                    setInterval(() => {
-                        const player = document.querySelector('#movie_player');
-                        if (player) player.classList.remove('ytp-idle');
-                    }, 700);
-
-                    // Switch to the video tab by default instead of static album art
-                    let attempts = 0;
-                    const viewTimer = setInterval(() => {
-                        if (window.__ytmDefaultViewApplied || attempts++ > 12) {
-                            clearInterval(viewTimer);
-                            return;
-                        }
-                        const tabs = document.querySelectorAll('[role=tab], tp-yt-paper-tab');
-                        for (const tab of tabs) {
-                            const text = (tab.innerText || tab.textContent || '').trim().toLowerCase();
-                            if (text !== 'video' && text !== 'vídeo') continue;
-
-                            window.__ytmDefaultViewApplied = true;
-                            const selected = tab.getAttribute('aria-selected') === 'true' ||
-                                             tab.classList.contains('iron-selected');
-                            if (!selected) tab.click();
-                            clearInterval(viewTimer);
-                            break;
-                        }
-                    }, 400);
-                });
-            ");
-
-            // Send the current Media Session artwork (album cover) to the host
-            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
-                let lastTrackKey = null;
-                setInterval(() => {
-                    if (window.location.hostname !== 'music.youtube.com') return;
-                    const media = navigator.mediaSession && navigator.mediaSession.metadata;
-                    const art = media && media.artwork && media.artwork[0] && media.artwork[0].src;
-                    const title = (media && media.title) || '';
-                    const artist = (media && media.artist) || '';
-                    const key = art + '|' + title + '|' + artist;
-                    if (art && key !== lastTrackKey) {
-                        lastTrackKey = key;
-                        const videoId = new URLSearchParams(location.search).get('v') || '';
-                        window.chrome.webview.postMessage({
-                            type: 'albumart', url: art, videoId: videoId, title: title, artist: artist
-                        });
-                    }
-                }, 1500);
-            ");
-
-            _webView.CoreWebView2.Navigate("https://music.youtube.com");
+            if (enable)
+            {
+                if (applied)
+                {
+                    ShowToast("NITRO ON\nactive for all songs and videos", "🏎️");
+                }
+                else
+                {
+                    ShowToast("NITRO enabled\nrestart popup for GPU path", "🏎️");
+                }
+            }
+            else
+            {
+                ShowToast("NITRO OFF\nstandard audio active", "🔊");
+            }
         }
 
         public async void NavigateHome()
@@ -1005,7 +1159,7 @@ namespace YTMusicPopup
 
         public async void PreviousTrack()
         {
-            if (_webView?.CoreWebView2 == null) return;
+            if (_webView.CoreWebView2 == null) return;
 
             await _webView.CoreWebView2.ExecuteScriptAsync(@"
                 (() => {
@@ -1026,7 +1180,7 @@ namespace YTMusicPopup
 
         public async void AdjustVolume(int delta)
         {
-            if (_webView?.CoreWebView2 == null) return;
+            if (_webView.CoreWebView2 == null) return;
 
             string script = @"
                 (() => {

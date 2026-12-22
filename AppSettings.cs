@@ -24,6 +24,14 @@ namespace YTMusicPopup
 
         public bool LastKnownLoggedIn { get; set; }
 
+        // NITRO: GPU-accelerated audio processing (Chromium AudioService offload + DSP).
+        // The switches are read at browser startup; the Web Audio DSP is applied live.
+        public bool NitroAudioEnabled { get; set; } = false;
+
+        // Set once the easter-egg track is detected. After that the NITRO button
+        // stays available for every song/video and the engine never auto-disengages.
+        public bool NitroUnlocked { get; set; } = false;
+
         private static string SettingsPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "YTMusicPopup",

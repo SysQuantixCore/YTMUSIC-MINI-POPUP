@@ -151,7 +151,7 @@ namespace YTMusicPopup
             _nitroButton = new Button
             {
                 Content = "NITRO",
-                Visibility = Visibility.Collapsed,
+                Visibility = _settings.NitroUnlocked ? Visibility.Visible : Visibility.Collapsed,
                 Height = 28,
                 Margin = new Thickness(0, 2, 0, 10),
                 Background = new SolidColorBrush(Color.FromRgb(12, 12, 12)),
@@ -162,7 +162,7 @@ namespace YTMusicPopup
                 FontWeight = FontWeights.ExtraBold,
                 FontStyle = FontStyles.Italic,
                 Cursor = System.Windows.Input.Cursors.Hand,
-                ToolTip = "Easter egg"
+                ToolTip = "Easter egg - click to toggle GPU audio processing"
             };
             _nitroButton.Click += (s, e) => NitroRequested?.Invoke(this, EventArgs.Empty);
             stack.Children.Add(_nitroButton);
@@ -229,7 +229,20 @@ namespace YTMusicPopup
 
         public void SetNitroVisible(bool visible)
         {
-            _nitroButton.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            _nitroButton.Visibility = (visible || _settings.NitroUnlocked)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        public void SetNitroAudioActive(bool active)
+        {
+            _nitroButton.Background = new SolidColorBrush(active
+                ? Color.FromRgb(225, 0, 35)
+                : Color.FromRgb(12, 12, 12));
+            _nitroButton.Foreground = active ? Brushes.Black : Brushes.White;
+            _nitroButton.ToolTip = active
+                ? "NITRO audio processing is ON for all media - click to turn off"
+                : "Toggle NITRO audio processing for all songs and videos";
         }
 
         public void ShowNear(Window owner)

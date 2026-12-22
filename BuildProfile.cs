@@ -20,5 +20,22 @@ namespace YTMusicPopup
             ? "msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter"
             : "msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter," +
               "InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion";
+
+        /// <summary>
+        /// Chromium switches that enable the GPU-backed AudioService path.
+        /// These are read once when the WebView2 browser process starts, so
+        /// they are emitted at startup whenever NITRO is persisted as active.
+        /// </summary>
+        public const string NitroAudioArgs =
+            " --enable-features=AudioServiceOutOfProcess" +
+            " --enable-gpu-rasterization" +
+            " --enable-zero-copy" +
+            " --ignore-gpu-blocklist";
+
+        /// <summary>
+        /// NITRO also disables the CPU-only renderer cap on x86 so the audio
+        /// thread is not starved by the low-RAM profile.
+        /// </summary>
+        public static string NitroRendererLimit => Is64Bit ? "" : " --renderer-process-limit=3";
     }
 }
